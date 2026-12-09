@@ -1,0 +1,25 @@
+[package]
+name = "deadpixel"
+version = "0.1.0"
+edition = "2021"
+description = "Video/image wallpaper that resolves out of ASCII glyphs, coarse to fine"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+fontdue = "0.9"
+libc = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+pam = "0.8"
+pollster = "0.4"
+raw-window-handle = "0.6"
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wgpu = "25"
+winit = "0.30"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
