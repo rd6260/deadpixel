@@ -208,6 +208,9 @@ pub struct Renderer {
     /// bindings with a black desk; `desks` has one per captured screen
     bind_group: wgpu::BindGroup,
     bound: Bound,
+    /// black stand-in for the desk binding, and the captured desks themselves
+    no_desk: wgpu::Texture,
+    desk_tex: Vec<wgpu::Texture>,
     desks: Vec<wgpu::BindGroup>,
     module: wgpu::ShaderModule,
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
@@ -430,6 +433,8 @@ impl Renderer {
             layout,
             bind_group,
             bound,
+            no_desk,
+            desk_tex: Vec::new(),
             desks: Vec::new(),
             module,
             pipelines: HashMap::new(),
@@ -504,8 +509,67 @@ impl Renderer {
     pub fn add_desk(&mut self, img: &image::RgbaImage) -> usize {
         let tex = rgba_texture(&self.gpu, "desk", img.width(), img.height(), Some(img.as_raw()));
         let bg = make_bind_group(&self.gpu.device, &self.layout, &self.uniform, &self.bound, &self.planes, &self.ui_tex, &tex);
+        self.desk_tex.push(tex);
         self.desks.push(bg);
         self.desks.len() - 1
+    }
+
+    /// Bind groups hold texture views, so they're rebuilt whenever one of the
+    /// textures is replaced.
+    fn rebind(&mut self) {
+        let d = &self.gpu.device;
+        self.bind_group = make_bind_group(d, &self.layout, &self.uniform, &self.bound, &self.planes, &self.ui_tex, &self.no_desk);
+        self.desks = self.desk_tex.iter().map(|t| make_bind_group(d, &self.layout, &self.uniform, &self.bound, &self.planes, &self.ui_tex, t)).collect();
+    }
+
+    /// Switch to another video or image (its first frame shows once decoded;
+    /// see `update` for the hold until then).
+    pub fn set_media(&mut self, media: Media) {
+        let (mw, mh) = (media.width, media.height);
+        if (mw, mh) != (self.media.width, self.media.height) {
+            let gpu = &self.gpu;
+            self.planes = [plane_texture(gpu, "y", mw, mh), plane_texture(gpu, "u", mw / 2, mh / 2), plane_texture(gpu, "v", mw / 2, mh / 2)];
+        }
+        self.media = media; // drops the old one, which stops its ffmpeg
+        self.rebind();
+    }
+
+    /// The media's newest frame as an image, e.g. to keep showing it while
+    /// switching to something else.
+    pub fn media_frame(&self) -> Option<image::RgbaImage> {
+        self.media.frame_rgba()
+    }
+
+    /// Replace the opening picture (None: black).
+    pub fn set_from(&mut self, img: Option<&image::RgbaImage>) {
+        let (tex, size) = match img {
+            Some(img) => (rgba_texture(&self.gpu, "from", img.width(), img.height(), Some(img.as_raw())), img.dimensions()),
+            None => (rgba_texture(&self.gpu, "from", 1, 1, Some(&[0, 0, 0, 255])), (1, 1)),
+        };
+        self.bound.from = tex;
+        self.from_size = size;
+        self.rebind();
+    }
+
+    /// Draw with another glyph set (font or ramp).
+    pub fn set_atlas(&mut self, atlas: &Atlas) {
+        self.bound.atlas = atlas_texture(&self.gpu, atlas);
+        self.ramp = atlas.ramp;
+        self.ui_base = atlas.ui_base;
+        self.rebind();
+    }
+
+    pub fn set_edges(&mut self, on: bool) {
+        self.edges = on;
+    }
+
+    pub fn set_motion(&mut self, motion: Motion) {
+        self.motion = motion;
+    }
+
+    /// Largest size an image or video frame is uploaded at.
+    pub fn max_dim(&self) -> u32 {
+        self.gpu.max_texture().min(crate::media::MAX_DIM)
     }
 
     fn encode(&mut self, view: &wgpu::TextureView, format: wgpu::TextureFormat, desk: Option<usize>) -> wgpu::CommandEncoder {

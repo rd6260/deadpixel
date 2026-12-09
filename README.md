@@ -17,6 +17,41 @@ cargo build --release
 Exactly one of `--wallpaper`, `--window`, `--lock` or `--lock-dry-run` is required.
 The video can also go anywhere as `--media katana.mp4` (or `--video katana.mp4`).
 
+## Install
+
+Prebuilt binaries for x86_64 and aarch64 Linux are on the
+[releases page](https://github.com/rd6260/deadpixel/releases). Each tarball
+contains the `deadpixel` binary and this README; put the binary anywhere on your
+`PATH`. Or build it yourself with `cargo install --path .`.
+
+It needs a Wayland compositor with wlr-layer-shell (Hyprland, sway, river, …) and
+a Vulkan driver (OpenGL is the fallback). At runtime it uses:
+
+| package | for |
+|---|---|
+| `ffmpeg` (`ffmpeg`, `ffprobe`) | video playback |
+| `fontconfig` and a monospace font | the glyphs (JetBrains Mono Bold if installed, or pass `--font`) |
+| `wayland`, `libxkbcommon`, `pam` | linked in; present on any desktop system |
+| `grim` (optional) | `--lock` fading in over your workspace |
+
+Building from source also needs `clang` (bindgen for the PAM bindings) and the
+development packages of `wayland`, `libxkbcommon` and `pam`.
+
+### Making a release
+
+The full procedure, including checks and fixing a failed release, is in
+[doc/release-guide.md](doc/release-guide.md). In short:
+
+Bump `version` in `Cargo.toml`, commit, then push a matching tag:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+`.github/workflows/release.yml` tests and builds both architectures and publishes
+the release with checksums. A tag that doesn't match `Cargo.toml` fails the run
+before anything is published. Tags with a hyphen (`v0.2.0-rc1`) become pre-releases.
+
 ## Options
 
 | option | what it does | default |
@@ -28,6 +63,8 @@ The video can also go anywhere as `--media katana.mp4` (or `--video katana.mp4`)
 | `--window` | Run in a regular window (one mode is required) | — |
 | `--fullscreen` | With `--window`: start fullscreen | off |
 | `--output <NAME>` | With `--wallpaper`: this monitor only (e.g. `eDP-1`) | every monitor |
+| `--detach` | With `--wallpaper`: run in the background, detached from the terminal. Returns once the wallpaper is up; startup errors still print in the terminal, and later output goes to a log next to the socket | off |
+| `--socket <PATH>` | With `--wallpaper`: where to listen for `deadpixel ctl` | `$XDG_RUNTIME_DIR/deadpixel/wallpaper-$WAYLAND_DISPLAY.sock` |
 | `--lock` | Lock the screen (see [Lockscreen](#lockscreen)) (one mode is required) | — |
 | `--lock-dry-run` | The lockscreen on every monitor, but nothing gets locked: the right password or Ctrl+Q quits (one mode is required) | — |
 | `--prompt <STYLE>` | Look of the password prompt (see [Lockscreen](#lockscreen)) | `auto` |
@@ -61,6 +98,43 @@ The video can also go anywhere as `--media katana.mp4` (or `--video katana.mp4`)
 | `diagonal` | Corner to corner |
 | `ripple` | Rings out from the center |
 | `random` | A different one of the above for every pass |
+
+## Controlling a running wallpaper
+
+`--wallpaper` listens on a Unix socket, and `deadpixel ctl` changes it while it
+runs:
+
+```sh
+deadpixel katana.mp4 --wallpaper --detach        # start it in the background
+deadpixel ctl get                                # every property and its value
+deadpixel ctl set media ~/Videos/other.mp4       # switch video: the current one breaks into it
+deadpixel ctl set end video                      # reveals again, into the plain video
+deadpixel ctl set transition infect              # used from the next reveal...
+deadpixel ctl replay                             # ...e.g. this one, from the opening picture
+deadpixel ctl quit                               # stop it
+```
+
+| property | value | takes effect |
+|---|---|---|
+| `media` | path to a video or image | right away: what's on screen freezes and breaks into the new one |
+| `cells` | glyph widths, e.g. `32,18,10,5` | right away: reveals again from what's on screen |
+| `end` | `ascii` or `video` | right away, the same way |
+| `motion` | `still` or `live` | right away |
+| `edges` | `on` or `off` | right away |
+| `fps` | frame-rate cap | right away |
+| `font` | path to a font, or `default` | right away |
+| `ramp` | the characters to draw with, or `default` | right away |
+| `cycle` | seconds, or `off` | right away |
+| `transition` | a `--transition` name | from the next reveal |
+| `step`, `hold` | seconds | from the next reveal |
+| `lead` | seconds, or `auto` | from the next replay |
+| `from` | path to an image, or `none` (open over the wallpaper beneath) | from the next replay |
+
+Paths are resolved relative to where you run `ctl`. Only one wallpaper per
+Wayland display listens on the default socket. With `--output NAME` the socket
+name gets `-NAME` appended, and `deadpixel ctl --output NAME …` talks to that
+one. `ctl --socket PATH` talks to any other. A socket left behind by a killed
+instance is replaced on the next start.
 
 ## Lockscreen
 
@@ -126,6 +200,7 @@ tries, then a 10-minute lockout. That's the same as hyprlock, which also uses th
 ```
 exec-once = awww-daemon        # or swww-daemon, hyprpaper, swaybg: your normal wallpaper
 exec-once = /path/to/deadpixel /path/to/katana.mp4 --wallpaper
+# then e.g. bind = SUPER, W, exec, deadpixel ctl set media ~/Videos/next.mp4
 ```
 
 It sits on the layer-shell *background* layer, like mpvpaper/swww, on top of

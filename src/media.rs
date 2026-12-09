@@ -158,6 +158,34 @@ impl Media {
         self.latest.lock().unwrap().serial > 0
     }
 
+    /// The newest frame as RGBA (BT.709 limited range back to full RGB), or
+    /// None before the first one has arrived.
+    pub fn frame_rgba(&self) -> Option<image::RgbaImage> {
+        let f = self.latest.lock().unwrap();
+        if f.serial == 0 {
+            return None;
+        }
+        let (w, h) = (self.width as usize, self.height as usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let (ys, us, vs) = (&f.data[..w * h], &f.data[w * h..w * h + cw * ch], &f.data[w * h + cw * ch..]);
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let ci = (y / 2).min(ch - 1) * cw + (x / 2).min(cw - 1);
+                let l = (ys[y * w + x] as f32 - 16.0) / 219.0;
+                let cb = (us[ci] as f32 - 128.0) / 224.0;
+                let cr = (vs[ci] as f32 - 128.0) / 224.0;
+                let rgb = [l + 1.5748 * cr, l - 0.1873 * cb - 0.4681 * cr, l + 1.8556 * cb];
+                let o = (y * w + x) * 4;
+                for i in 0..3 {
+                    out[o + i] = (rgb[i] * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                out[o + 3] = 255;
+            }
+        }
+        image::RgbaImage::from_raw(self.width, self.height, out)
+    }
+
     /// Run `f` on the newest frame if it hasn't been handed out yet.
     pub fn with_new_frame(&mut self, f: impl FnOnce(&[u8])) {
         let frame = self.latest.lock().unwrap();

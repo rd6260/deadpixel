@@ -1,9 +1,18 @@
-//! Default mode: a wlr-layer-shell surface on the background layer of every
+//! `--wallpaper`: a wlr-layer-shell surface on the background layer of every
 //! output (or just `--output NAME`), the same mechanism mpvpaper/swww use.
 //! Rendering is driven by frame callbacks, so a fully covered wallpaper costs
 //! nothing on the GPU.
+//!
+//! It listens on a control socket (ipc.rs) for `deadpixel ctl`: the main loop
+//! polls the Wayland connection and the socket together, so requests are
+//! answered even while no frames are being drawn.
 
+use crate::ipc::Server;
 use crate::renderer::{Pacer, Renderer};
+use crate::timeline::{End, Motion, Stage, Style, SRC_FROM, SRC_MEDIA};
+use clap::ValueEnum;
+use std::os::fd::{AsFd, AsRawFd};
+use std::path::PathBuf;
 use anyhow::{anyhow, Context, Result};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
 use smithay_client_toolkit::{
@@ -21,8 +30,23 @@ use std::ptr::NonNull;
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_output, wl_surface},
+    backend::WaylandError,
     Connection, Proxy, QueueHandle,
 };
+
+/// What `deadpixel ctl` can change that isn't kept in the renderer or timeline.
+pub struct Settings {
+    pub media: PathBuf,
+    pub from: Option<PathBuf>,
+    /// the --from picture, kept to restore it on replay (the renderer's copy is
+    /// replaced by a still of the old video when switching media)
+    pub from_img: Option<image::RgbaImage>,
+    pub motion: Motion,
+    pub edges: bool,
+    pub font: Option<PathBuf>,
+    pub ramp: String,
+    pub video_width: u32,
+}
 
 /// A wgpu surface drawing into a raw wl_surface. The caller must drop it
 /// before the wl_surface and the connection.
@@ -64,6 +88,8 @@ struct App {
     only: Option<String>,
     screens: Vec<Screen>,
     error: Option<anyhow::Error>,
+    settings: Settings,
+    quit: bool,
 }
 
 impl App {
@@ -97,6 +123,10 @@ impl App {
         wl.frame(qh, wl.clone()); // fires at the next refresh
         if s.pacer.due() || s.fresh {
             s.fresh = false;
+            if s.opaque && self.renderer.shows_beneath() {
+                wl.set_opaque_region(None); // replaying over the wallpaper beneath
+                s.opaque = false;
+            }
             if !s.opaque && !self.renderer.shows_beneath() {
                 // from now on the wallpaper beneath ours is fully covered: say
                 // so, and the compositor stops blending it in every frame
@@ -119,6 +149,163 @@ impl App {
             Ok(c) => s.config = Some(c),
             Err(e) => self.error = Some(e),
         }
+    }
+
+    /// Handle one `deadpixel ctl` request; the Ok text is printed by ctl.
+    fn request(&mut self, args: &[String]) -> Result<String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match args.as_slice() {
+            ["get"] => Ok(crate::ipc::prop_names().iter().map(|p| format!("{p:<11} {}", self.prop(p))).collect::<Vec<_>>().join("\n")),
+            ["get", prop] if crate::ipc::prop_names().contains(prop) => Ok(self.prop(prop)),
+            ["set", prop, value] => self.set(prop, value),
+            ["replay"] => {
+                self.replay();
+                Ok(String::new())
+            }
+            ["quit"] => {
+                self.quit = true;
+                Ok(String::new())
+            }
+            ["get", prop] | ["set", prop, ..] => Err(anyhow!("unknown property '{prop}' (known: {})", crate::ipc::prop_names().join(", "))),
+            _ => Err(anyhow!("unknown request {:?}; try get, set, replay or quit", args.join(" "))),
+        }
+    }
+
+    fn prop(&self, name: &str) -> String {
+        let cfg = self.renderer.timeline.config();
+        let secs = |v: f32| format!("{v}");
+        match name {
+            "media" => self.settings.media.display().to_string(),
+            "from" => self.settings.from.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
+            "cells" => cfg.cells.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(","),
+            "end" => name_of(cfg.end),
+            "transition" => name_of(cfg.style),
+            "motion" => name_of(self.settings.motion),
+            "step" => secs(cfg.step),
+            "hold" => secs(cfg.hold),
+            "lead" => cfg.lead.map(secs).unwrap_or_else(|| "auto".into()),
+            "cycle" => cfg.cycle.map(secs).unwrap_or_else(|| "off".into()),
+            "edges" => if self.settings.edges { "on" } else { "off" }.into(),
+            "fps" => format!("{}", self.renderer.fps),
+            "font" => self.settings.font.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "default".into()),
+            "ramp" => self.settings.ramp.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn set(&mut self, prop: &str, v: &str) -> Result<String> {
+        const LATER: &str = "applies from the next reveal (deadpixel ctl replay to see it now)";
+        let mut cfg = self.renderer.timeline.config().clone();
+        let secs = |v: &str| -> Result<f32> {
+            v.parse::<f32>().ok().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| anyhow!("'{v}' isn't a number of seconds"))
+        };
+        match prop {
+            "media" => {
+                let path = PathBuf::from(v);
+                let max = self.renderer.max_dim();
+                let media = crate::media::Media::probe(&path)?.start(self.settings.video_width.min(max), max)?;
+                // what's on screen now opens the new reveal; a video has to be
+                // frozen into a still first, since its source is being replaced
+                let mut open = self.renderer.timeline.showing();
+                if open.src == SRC_MEDIA {
+                    open = match self.renderer.media_frame() {
+                        Some(still) => {
+                            self.renderer.set_from(Some(&still));
+                            Stage { cell: open.cell, src: SRC_FROM }
+                        }
+                        None => Stage { cell: 0.0, src: crate::timeline::SRC_BLACK },
+                    };
+                }
+                self.renderer.set_media(media);
+                self.renderer.timeline.run_from(open);
+                self.settings.media = path;
+                Ok(String::new())
+            }
+            "from" => {
+                if v == "none" {
+                    self.settings.from = None;
+                    self.settings.from_img = None;
+                } else {
+                    let path = PathBuf::from(v);
+                    self.settings.from_img = Some(crate::media::load_image(&path, self.renderer.max_dim())?);
+                    self.settings.from = Some(path);
+                }
+                Ok(LATER.into())
+            }
+            "cells" | "end" => {
+                if prop == "cells" {
+                    let cells: Vec<f32> = v.split(',').map(|c| c.trim().parse::<f32>()).collect::<Result<_, _>>().map_err(|_| anyhow!("cells: expected widths like 32,18,10,5"))?;
+                    cfg.cells = cells.into_iter().filter(|c| *c >= 1.0).collect();
+                } else {
+                    cfg.end = End::from_str(v, true).map_err(|_| anyhow!("end: ascii or video"))?;
+                }
+                // reveal again, from what's showing into the new end state
+                self.renderer.timeline.reconfigure(cfg);
+                let now = self.renderer.timeline.showing();
+                self.renderer.timeline.run_from(now);
+                Ok(String::new())
+            }
+            "transition" => {
+                cfg.style = Style::from_str(v, true).map_err(|_| anyhow!("transition: one of {}", names::<Style>()))?;
+                self.renderer.timeline.reconfigure(cfg);
+                Ok(LATER.into())
+            }
+            "step" | "hold" | "lead" | "cycle" => {
+                match prop {
+                    "step" => cfg.step = secs(v)?.max(0.1),
+                    "hold" => cfg.hold = secs(v)?,
+                    "lead" => cfg.lead = if v == "auto" { None } else { Some(secs(v)?) },
+                    _ => cfg.cycle = if v == "off" { None } else { Some(secs(v)?) },
+                }
+                self.renderer.timeline.reconfigure(cfg);
+                Ok(if prop == "cycle" { String::new() } else { LATER.into() })
+            }
+            "motion" => {
+                let m = Motion::from_str(v, true).map_err(|_| anyhow!("motion: still or live"))?;
+                self.renderer.set_motion(m);
+                self.settings.motion = m;
+                Ok(String::new())
+            }
+            "edges" => {
+                let on = match v {
+                    "on" | "true" | "yes" | "1" => true,
+                    "off" | "false" | "no" | "0" => false,
+                    _ => return Err(anyhow!("edges: on or off")),
+                };
+                self.renderer.set_edges(on);
+                self.settings.edges = on;
+                Ok(String::new())
+            }
+            "fps" => {
+                let fps = v.parse::<f32>().ok().filter(|f| f.is_finite() && *f >= 1.0).ok_or_else(|| anyhow!("fps: a number, at least 1"))?;
+                self.renderer.fps = fps;
+                for s in &mut self.screens {
+                    s.pacer = Pacer::new(fps);
+                }
+                Ok(String::new())
+            }
+            "font" | "ramp" => {
+                let mut font = self.settings.font.clone();
+                let mut ramp = self.settings.ramp.clone();
+                if prop == "font" {
+                    font = (v != "default").then(|| PathBuf::from(v));
+                } else {
+                    ramp = if v == "default" { crate::atlas::DEFAULT_RAMP.to_owned() } else { v.to_owned() };
+                }
+                let atlas = crate::atlas::build(&crate::atlas::find_font(font.as_deref())?, &ramp)?;
+                self.renderer.set_atlas(&atlas);
+                (self.settings.font, self.settings.ramp) = (font, ramp);
+                Ok(String::new())
+            }
+            _ => Err(anyhow!("unknown property '{prop}' (known: {})", crate::ipc::prop_names().join(", "))),
+        }
+    }
+
+    /// The whole reveal again, from the --from picture or the wallpaper beneath.
+    fn replay(&mut self) {
+        self.renderer.set_from(self.settings.from_img.as_ref());
+        self.renderer.timeline.set_opening(self.settings.from_img.is_some());
+        self.renderer.timeline.restart();
     }
 
     fn index_of(&self, wl: &wl_surface::WlSurface) -> Option<usize> {
@@ -190,7 +377,15 @@ delegate_output!(App);
 delegate_layer!(App);
 delegate_registry!(App);
 
-pub fn run(renderer: Renderer, only: Option<String>) -> Result<()> {
+fn name_of(v: impl ValueEnum) -> String {
+    v.to_possible_value().map(|p| p.get_name().to_owned()).unwrap_or_default()
+}
+
+fn names<T: ValueEnum>() -> String {
+    T::value_variants().iter().map(|v| name_of(v.clone())).collect::<Vec<_>>().join(", ")
+}
+
+pub fn run(renderer: Renderer, only: Option<String>, settings: Settings, server: Server) -> Result<()> {
     let conn = Connection::connect_to_env().context("not running under Wayland (use --window instead)")?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -207,6 +402,8 @@ pub fn run(renderer: Renderer, only: Option<String>) -> Result<()> {
         only,
         screens: Vec::new(),
         error: None,
+        settings,
+        quit: false,
     };
 
     // the first roundtrips announce the outputs, which creates the layers
@@ -216,14 +413,45 @@ pub fn run(renderer: Renderer, only: Option<String>) -> Result<()> {
         let names: Vec<String> = app.outputs.outputs().filter_map(|o| app.outputs.info(&o)?.name).collect();
         return Err(anyhow!("no matching output; available: {}", names.join(", ")));
     }
+    eprintln!("deadpixel: listening on {}", server.path().display());
+    crate::detach::ready();
 
     loop {
-        queue.blocking_dispatch(&mut app)?;
+        queue.dispatch_pending(&mut app)?;
         if let Some(e) = app.error.take() {
             return Err(e);
         }
-        if app.screens.is_empty() {
+        if app.screens.is_empty() || app.quit {
             return Ok(());
+        }
+        match conn.flush() {
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            r => r?,
+        }
+        // wait for Wayland events or a ctl request, whichever comes first
+        let Some(guard) = queue.prepare_read() else { continue };
+        let mut fds = [
+            libc::pollfd { fd: guard.connection_fd().as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: server.fd(), events: libc::POLLIN, revents: 0 },
+        ];
+        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e).context("waiting for events");
+            }
+            continue;
+        }
+        if fds[0].revents != 0 {
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            drop(guard);
+        }
+        if fds[1].revents != 0 {
+            server.serve(|args| app.request(&args));
         }
     }
 }

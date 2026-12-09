@@ -67,7 +67,7 @@ pub enum Motion {
     Live,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Stage {
     /// glyph cell width in px at 1080p; 0 = raw pixels
     pub cell: f32,
@@ -104,20 +104,45 @@ impl Rng {
     }
 }
 
+/// Everything about the reveal that can be set (and changed while running).
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// glyph widths, coarse to fine (empty: no glyph passes)
+    pub cells: Vec<f32>,
+    pub end: End,
+    pub style: Style,
+    pub step: f32,
+    pub hold: f32,
+    /// None: 1.2 s with an opening picture, 0.3 s over black / what's beneath
+    pub lead: Option<f32>,
+    pub cycle: Option<f32>,
+    /// seconds the --from picture fades in (0 = no fade)
+    pub fade: f32,
+}
+
+impl Config {
+    fn end(&self) -> End {
+        if self.cells.is_empty() {
+            End::Video
+        } else {
+            self.end
+        }
+    }
+}
+
 pub struct Timeline {
-    first: Vec<Stage>,
-    again: Vec<Stage>,
+    cfg: Config,
+    /// source of the opening stage (SRC_FROM, SRC_BLACK or SRC_BENEATH)
+    open: f32,
+    /// the stages of the run in progress, and how long it waits before the
+    /// first pass (including the fade-in on run 0)
+    stages: Vec<Stage>,
+    run_lead: f32,
     run: u32,
     start: Instant,
     clock: Instant,
-    step: f32,
-    hold: f32,
-    lead: f32,
-    /// seconds the opening picture takes to fade in, before the lead; 0 = no fade
+    /// seconds the opening picture takes to fade in on run 0; 0 = no fade
     fade: f32,
-    fade_secs: f32,
-    cycle: Option<f32>,
-    style: Style,
     rng: Rng,
     /// per-run choices: one pattern per pass, and the infect origin
     patterns: Vec<f32>,
@@ -127,45 +152,60 @@ pub struct Timeline {
 }
 
 impl Timeline {
-    pub fn new(cells: &[f32], has_from: bool, fade: f32, lead: Option<f32>, step: f32, hold: f32, cycle: Option<f32>, style: Style, end: End) -> Self {
-        let glyphs: Vec<Stage> = cells.iter().map(|&c| Stage { cell: c, src: SRC_MEDIA }).collect();
-        let raw = Stage { cell: 0.0, src: SRC_MEDIA };
-        let open = Stage { cell: 0.0, src: if has_from { SRC_FROM } else { SRC_BLACK } };
-        let last = match (end, glyphs.last()) {
-            (End::Ascii, Some(&g)) => g,
-            _ => raw,
-        };
-        let tail: &[Stage] = if last.cell > 0.0 { &[] } else { &[raw] };
-
-        let first: Vec<Stage> = [open].iter().chain(&glyphs).chain(tail).copied().collect();
-        let again: Vec<Stage> = [last].iter().chain(&glyphs).chain(tail).copied().collect();
+    pub fn new(cfg: Config, has_from: bool) -> Self {
         let now = Instant::now();
         let mut t = Self {
-            first,
-            again,
+            fade: if has_from { cfg.fade.max(0.0) } else { 0.0 },
+            cfg,
+            open: if has_from { SRC_FROM } else { SRC_BLACK },
+            stages: Vec::new(),
+            run_lead: 0.0,
             run: 0,
             start: now,
             clock: now,
-            step,
-            hold,
-            lead: lead.unwrap_or(if has_from { 1.2 } else { 0.3 }).max(0.0),
-            fade: if has_from { fade.max(0.0) } else { 0.0 },
-            fade_secs: fade.max(0.0),
-            cycle,
-            style,
             rng: Rng::new(),
             patterns: Vec::new(),
             origin: (0.5, 0.5),
             pinned: None,
         };
-        t.new_run();
+        t.restart();
         t
     }
 
-    fn new_run(&mut self) {
-        let n = self.first.len().max(self.again.len());
-        self.patterns = (0..n)
-            .map(|_| match self.style {
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    /// Change the settings. The run in progress keeps going as it was (except
+    /// for --cycle, which is checked all the time); the next one uses them.
+    pub fn reconfigure(&mut self, cfg: Config) {
+        self.cfg = cfg;
+    }
+
+    /// What stays on screen once a reveal is over.
+    fn last(&self) -> Stage {
+        let raw = Stage { cell: 0.0, src: SRC_MEDIA };
+        match (self.cfg.end(), self.cfg.cells.last()) {
+            (End::Ascii, Some(&c)) => Stage { cell: c, src: SRC_MEDIA },
+            _ => raw,
+        }
+    }
+
+    /// A reveal: `open`, then every glyph size, then the end state.
+    fn path(&self, open: Stage) -> Vec<Stage> {
+        let glyphs = self.cfg.cells.iter().map(|&c| Stage { cell: c, src: SRC_MEDIA });
+        let last = self.last();
+        let tail = (last.cell == 0.0).then_some(Stage { cell: 0.0, src: SRC_MEDIA });
+        std::iter::once(open).chain(glyphs).chain(tail).collect()
+    }
+
+    fn begin(&mut self, run: u32, stages: Vec<Stage>, lead: f32) {
+        self.run = run;
+        self.stages = stages;
+        self.run_lead = lead;
+        self.start = Instant::now();
+        self.patterns = (0..self.stages.len())
+            .map(|_| match self.cfg.style {
                 Style::Random => Style::ALL[(self.rng.next() * Style::ALL.len() as f32) as usize % Style::ALL.len()].code(),
                 s => s.code(),
             })
@@ -173,24 +213,51 @@ impl Timeline {
         self.origin = (0.25 + self.rng.next() * 0.5, 0.25 + self.rng.next() * 0.5);
     }
 
+    /// Play the whole reveal again from the opening picture.
+    pub fn restart(&mut self) {
+        let lead = self.cfg.lead.unwrap_or(if self.open == SRC_FROM { 1.2 } else { 0.3 }).max(0.0);
+        let stages = self.path(Stage { cell: 0.0, src: self.open });
+        self.begin(0, stages, self.fade + lead);
+    }
+
+    /// Reveal again, starting right away from `open` (usually what's on screen
+    /// now) instead of the opening picture.
+    pub fn run_from(&mut self, open: Stage) {
+        let stages = self.path(open);
+        self.begin(self.run + 1, stages, 0.0);
+    }
+
+    /// The stage on screen now, or the one being revealed if a pass is running.
+    pub fn showing(&mut self) -> Stage {
+        let s = self.state();
+        if s.progress > 0.0 {
+            s.b
+        } else {
+            s.a
+        }
+    }
+
+    /// Open with the --from picture (true) or what's beneath the surface (false)
+    /// from the next `restart`.
+    pub fn set_opening(&mut self, has_from: bool) {
+        self.open = if has_from { SRC_FROM } else { SRC_BENEATH };
+    }
+
     /// Start from whatever is beneath the surface instead of --from or black.
     pub fn open_over_beneath(&mut self) {
-        self.first[0].src = SRC_BENEATH;
+        self.open = SRC_BENEATH;
+        if self.run == 0 {
+            self.stages[0].src = SRC_BENEATH;
+        }
     }
 
-    pub fn restart(&mut self) {
-        self.run = 0;
-        self.start = Instant::now();
-        self.new_run();
-    }
-
-    /// Keep the first run from going past its opening picture (call every
-    /// frame for as long as the media has nothing to show yet).
+    /// Keep the run from going past its lead (call every frame for as long as
+    /// the media has nothing to show yet).
     pub fn hold_at_lead(&mut self) {
-        if self.run != 0 || self.pinned.is_some() {
+        if self.pinned.is_some() {
             return;
         }
-        let lead = std::time::Duration::from_secs_f32(self.fade + self.lead);
+        let lead = std::time::Duration::from_secs_f32(self.run_lead);
         if self.start.elapsed() > lead {
             self.start = Instant::now().checked_sub(lead).unwrap_or(self.start);
         }
@@ -203,7 +270,11 @@ impl Timeline {
     /// Fade the opening picture in even without --from (it then fades in over
     /// a capture of the screen, see Renderer::add_desk).
     pub fn fade_from_screen(&mut self) {
-        self.fade = self.fade_secs;
+        let extra = self.cfg.fade.max(0.0) - self.fade;
+        self.fade = self.cfg.fade.max(0.0);
+        if self.run == 0 {
+            self.run_lead += extra;
+        }
     }
 
     fn elapsed(&self, since: Instant) -> f32 {
@@ -213,21 +284,20 @@ impl Timeline {
     pub fn state(&mut self) -> State {
         let time = self.elapsed(self.clock);
         loop {
-            let stages = if self.run == 0 { &self.first } else { &self.again };
-            let lead = if self.run == 0 { self.fade + self.lead } else { 0.0 };
-            let per = self.step + self.hold;
-            let passes = stages.len() - 1;
-            let reveal_end = lead + passes.saturating_sub(1) as f32 * per + self.step;
+            let lead = self.run_lead;
+            let per = self.cfg.step + self.cfg.hold;
+            let passes = self.stages.len() - 1;
+            let reveal_end = lead + passes.saturating_sub(1) as f32 * per + self.cfg.step;
             let t = self.elapsed(self.start);
 
-            if let Some(c) = self.cycle {
+            if let Some(c) = self.cfg.cycle {
                 if t > reveal_end + c && self.pinned.is_none() {
-                    self.run += 1;
-                    self.start = Instant::now();
-                    self.new_run();
+                    let stages = self.path(self.last());
+                    self.begin(self.run + 1, stages, 0.0);
                     continue;
                 }
             }
+            let stages = &self.stages;
             let revealing = passes > 0 && t < reveal_end;
             let from_fade = if self.run == 0 && self.fade > 0.0 {
                 // ease-out: most of the picture is there within the first
@@ -256,13 +326,13 @@ impl Timeline {
                 return State { a: stages[passes], b: stages[passes], ..base };
             }
             let local = t - lead - k as f32 * per;
-            if local >= self.step {
+            if local >= self.cfg.step {
                 return State { a: stages[k + 1], b: stages[k + 1], ..base };
             }
             return State {
                 a: stages[k],
                 b: stages[k + 1],
-                progress: local / self.step,
+                progress: local / self.cfg.step,
                 pattern: self.patterns[k],
                 seed: (k as u32 * 7 + self.run * 131 + 1) as f32,
                 ..base
@@ -275,9 +345,27 @@ impl Timeline {
 mod tests {
     use super::*;
 
+    fn cfg(cells: &[f32], fade: f32, lead: Option<f32>, step: f32, hold: f32) -> Config {
+        Config { cells: cells.to_vec(), end: End::Ascii, style: Style::Breach, step, hold, lead, cycle: None, fade }
+    }
+
+    #[test]
+    fn run_from_starts_at_the_given_stage_and_ends_on_the_new_config() {
+        let mut t = Timeline::new(cfg(&[32.0, 10.0], 0.0, None, 0.5, 0.1), false);
+        let now = Stage { cell: 10.0, src: SRC_FROM };
+        t.reconfigure(Config { end: End::Video, ..cfg(&[18.0], 0.0, None, 0.5, 0.1) });
+        t.run_from(now);
+        t.pin(0.0);
+        assert_eq!(t.state().a, now);
+        t.pin(100.0);
+        let s = t.state();
+        assert_eq!((s.a.cell, s.a.src), (0.0, SRC_MEDIA), "ends on the plain video");
+        assert_eq!(t.stages.iter().map(|s| s.cell).collect::<Vec<_>>(), vec![10.0, 18.0, 0.0]);
+    }
+
     #[test]
     fn holds_the_opening_picture_until_the_media_is_ready() {
-        let mut t = Timeline::new(&[32.0, 10.0], true, 0.0, Some(0.0), 0.5, 0.1, None, Style::Breach, End::Ascii);
+        let mut t = Timeline::new(cfg(&[32.0, 10.0], 0.0, Some(0.0), 0.5, 0.1), true);
         std::thread::sleep(std::time::Duration::from_millis(120));
         t.hold_at_lead();
         let s = t.state();
@@ -289,7 +377,7 @@ mod tests {
 
     #[test]
     fn fade_in_eases_out() {
-        let mut t = Timeline::new(&[32.0], true, 0.8, None, 0.9, 0.6, None, Style::Breach, End::Ascii);
+        let mut t = Timeline::new(cfg(&[32.0], 0.8, None, 0.9, 0.6), true);
         t.pin(0.16);
         assert!((t.state().from_fade - 0.488).abs() < 0.01);
         t.pin(0.8);
