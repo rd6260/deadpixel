@@ -11,7 +11,6 @@ use crate::ipc::Server;
 use crate::renderer::{Pacer, Renderer};
 use crate::timeline::{End, Motion, Stage, Style, SRC_FROM, SRC_MEDIA};
 use clap::ValueEnum;
-use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
 use anyhow::{anyhow, Context, Result};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
@@ -30,7 +29,6 @@ use std::ptr::NonNull;
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_output, wl_surface},
-    backend::WaylandError,
     Connection, Proxy, QueueHandle,
 };
 
@@ -424,33 +422,8 @@ pub fn run(renderer: Renderer, only: Option<String>, settings: Settings, server:
         if app.screens.is_empty() || app.quit {
             return Ok(());
         }
-        match conn.flush() {
-            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            r => r?,
-        }
         // wait for Wayland events or a ctl request, whichever comes first
-        let Some(guard) = queue.prepare_read() else { continue };
-        let mut fds = [
-            libc::pollfd { fd: guard.connection_fd().as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: server.fd(), events: libc::POLLIN, revents: 0 },
-        ];
-        if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                return Err(e).context("waiting for events");
-            }
-            continue;
-        }
-        if fds[0].revents != 0 {
-            match guard.read() {
-                Ok(_) => {}
-                Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            drop(guard);
-        }
-        if fds[1].revents != 0 {
+        if crate::ipc::wait(&conn, &mut queue, Some(&server))? {
             server.serve(|args| app.request(&args));
         }
     }

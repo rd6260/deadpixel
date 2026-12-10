@@ -6,7 +6,7 @@
 
 struct U {
     a: vec4f, // res.x, res.y, time, progress
-    b: vec4f, // cell_a, cell_b, src_a, src_b   (cell 0 = raw image; src 0 from, 1 media, 2 black, 3 beneath)
+    b: vec4f, // cell_a, cell_b, src_a, src_b   (cell 0 = raw image; src 0 from, 1 media, 2 black, 3 beneath, 4 desk)
     c: vec4f, // from_w, from_h, media_w, media_h
     d: vec4f, // ramp_len, atlas_cols, glyph_w, glyph_h  (atlas pixels; edge glyphs follow the ramp)
     e: vec4f, // srgb_out, seed, pattern, -
@@ -84,6 +84,10 @@ fn src(which: f32, p: vec2f) -> vec3f {
         let cb = (textureSampleLevel(t_u, media_samp, uv, 0.0).r * 255.0 - 128.0) / 224.0;
         let cr = (textureSampleLevel(t_v, media_samp, uv, 0.0).r * 255.0 - 128.0) / 224.0;
         return clamp(vec3f(y + 1.5748 * cr, y - 0.1873 * cb - 0.4681 * cr, y + 1.8556 * cb), vec3f(0.0), vec3f(1.0));
+    } else if which > 3.5 {
+        // the screen as it was before we took over (--lock), captured at its
+        // own resolution: no cover, no zoom
+        return textureSampleLevel(t_desk, media_samp, p / u.a.xy, 0.0).rgb;
     } else if which > 2.5 {
         beneath = 1.0;
     }

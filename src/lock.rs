@@ -8,7 +8,12 @@
 //! `--lock-dry-run` runs the same thing on overlay layer-shell surfaces (one per
 //! monitor, holding the keyboard) without creating a session lock, so nothing is
 //! actually locked: the right password or Ctrl+Q quits.
+//!
+//! Both listen on a socket (ipc.rs) for `deadpixel --unlock`, which unlocks
+//! without the password. Like the password, it can only end the lock, and only
+//! this user can reach the socket ($XDG_RUNTIME_DIR/deadpixel is 0700).
 
+use crate::ipc::Server;
 use crate::lockui::{Key, LockUi};
 use crate::renderer::{Pacer, Renderer};
 use crate::wallpaper::gpu_surface;
@@ -83,6 +88,8 @@ struct App {
     screens: Vec<Screen>,
     error: Option<anyhow::Error>,
     done: bool,
+    /// `--unlock` came before the compositor confirmed the lock
+    unlock_when_locked: bool,
 }
 
 impl App {
@@ -164,12 +171,30 @@ impl App {
         }
         let _ = self.conn.roundtrip(); // make sure the compositor saw it before we exit
     }
+
+    /// A request on the socket, from `deadpixel --unlock`.
+    fn request(&mut self, args: &[String]) -> Result<String> {
+        match args {
+            [cmd] if cmd == "unlock" => {
+                match &self.lock {
+                    // a lock can only be released once it's in place
+                    Some(lock) if !lock.is_locked() => self.unlock_when_locked = true,
+                    _ => self.unlock(),
+                }
+                Ok(String::new())
+            }
+            _ => Err(anyhow!("unknown request {args:?} (the lockscreen only takes `unlock`)")),
+        }
+    }
 }
 
 impl SessionLockHandler for App {
     fn locked(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: SessionLock) {
         // the surfaces were made right after the lock request; this only
         // catches an output that showed up in between
+        if self.unlock_when_locked {
+            return self.unlock();
+        }
         let outputs: Vec<_> = self.outputs.outputs().collect();
         for o in outputs {
             if let Err(e) = self.add_screen(qh, o) {
@@ -324,7 +349,8 @@ delegate_layer!(App);
 delegate_registry!(App);
 
 /// `desks`: what each output showed at launch, by name (see desk.rs).
-pub fn run(renderer: Renderer, ui: LockUi, dry_run: bool, desks: std::collections::HashMap<String, image::RgbaImage>) -> Result<()> {
+/// `server`: where `deadpixel --unlock` reaches it.
+pub fn run(renderer: Renderer, ui: LockUi, dry_run: bool, desks: std::collections::HashMap<String, image::RgbaImage>, server: Option<Server>) -> Result<()> {
     let conn = Connection::connect_to_env().context("not running under Wayland")?;
     let (globals, mut queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -348,6 +374,7 @@ pub fn run(renderer: Renderer, ui: LockUi, dry_run: bool, desks: std::collection
         screens: Vec::new(),
         error: None,
         done: false,
+        unlock_when_locked: false,
     };
     queue.roundtrip(&mut app)?; // learn the outputs and seats first
     app.renderer.prewarm();
@@ -356,7 +383,7 @@ pub fn run(renderer: Renderer, ui: LockUi, dry_run: bool, desks: std::collection
         app.desks.insert(name, i);
     }
     if !app.desks.is_empty() {
-        app.renderer.timeline.fade_from_screen();
+        app.renderer.timeline.open_over_screen();
     }
     if !dry_run {
         app.lock = Some(app.lock_state.lock(&qh).map_err(|_| anyhow!("the compositor doesn't support ext-session-lock-v1"))?);
@@ -368,13 +395,22 @@ pub fn run(renderer: Renderer, ui: LockUi, dry_run: bool, desks: std::collection
         app.add_screen(&qh, o)?;
     }
 
-    while !app.done {
-        queue.blocking_dispatch(&mut app)?;
+    loop {
+        queue.dispatch_pending(&mut app)?;
         if let Some(e) = app.error.take() {
             // keep the session locked: fail closed. The compositor shows its
             // fallback screen and a new locker can take over.
             return Err(e);
         }
+        if app.done {
+            return Ok(());
+        }
+        // frames stop coming while the monitors are off, so the socket is
+        // watched alongside Wayland rather than between frames
+        if crate::ipc::wait(&conn, &mut queue, server.as_ref())? {
+            if let Some(server) = &server {
+                server.serve(|args| app.request(&args));
+            }
+        }
     }
-    Ok(())
 }

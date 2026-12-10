@@ -7,6 +7,7 @@
 //!     deadpixel katana.mp4 --window                       # regular window (f: fullscreen, r: replay)
 //!     deadpixel katana.mp4 --lock                         # lock the screen
 //!     deadpixel katana.mp4 --lock-dry-run                 # try the lockscreen without locking anything
+//!     deadpixel --unlock                                  # unlock it from a script, ssh or a TTY
 //!     deadpixel katana.mp4 --wallpaper --detach           # in the background, then:
 //!     deadpixel ctl set media other.mp4                   # change it while it runs
 
@@ -30,7 +31,7 @@ use timeline::{End, Motion, Style};
 
 #[derive(Parser)]
 #[command(version, about = "A video/image wallpaper that resolves out of ASCII glyphs, coarse to fine.")]
-#[command(group(clap::ArgGroup::new("source").args(["media", "media_flag"]).required(true).multiple(false)))]
+#[command(group(clap::ArgGroup::new("source").args(["media", "media_flag"]).multiple(false)))]
 #[command(group(clap::ArgGroup::new("mode").args(["wallpaper", "window", "lock", "lock_dry_run"]).multiple(false)))]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
 struct Args {
@@ -39,13 +40,15 @@ struct Args {
 
     /// Video or image to reveal (videos loop forever; needs ffmpeg). Or pass
     /// it with --media
+    #[arg(required_unless_present_any = ["media_flag", "unlock"])]
     media: Option<PathBuf>,
 
     /// The video or image to reveal, as a flag instead of the first argument
     #[arg(long = "media", visible_alias = "video", value_name = "PATH")]
     media_flag: Option<PathBuf>,
 
-    /// Image that breaks apart into glyphs first (default: black)
+    /// Image that breaks apart into glyphs first (default: what's on screen with
+    /// --wallpaper and --lock, black with --window)
     #[arg(long)]
     from: Option<PathBuf>,
 
@@ -85,6 +88,11 @@ struct Args {
     #[arg(long, help_heading = "Mode (pick one)")]
     lock_dry_run: bool,
 
+    /// Unlock a running --lock (or end a --lock-dry-run) without the password,
+    /// then exit. Without $WAYLAND_DISPLAY (ssh, a TTY) it unlocks every one
+    #[arg(long, exclusive = true)]
+    unlock: bool,
+
     /// Look of the password prompt
     #[arg(long, value_enum, default_value_t = lockui::Prompt::Auto)]
     prompt: lockui::Prompt,
@@ -109,14 +117,15 @@ struct Args {
     #[arg(long, value_enum, default_value_t = Motion::Still)]
     motion: Motion,
 
-    /// Seconds the opening picture takes to fade in: over the workspace with
-    /// --lock (captured with grim), out of black with --window (--from only).
-    /// Not with --wallpaper, which starts from your current wallpaper [default: 0.8]
+    /// Seconds the --from picture takes to fade in: over the workspace with
+    /// --lock, out of black with --window. Without --from there's nothing to
+    /// fade: the reveal starts from what's on screen (or black) [default: 0.8]
     #[arg(long, value_name = "SECS")]
     fade_in: Option<f32>,
 
-    /// Seconds the starting picture (--from, or black) stays before the first
-    /// pass, once faded in [default: 1.2 with --from, 0.3 without]
+    /// Seconds the starting picture (--from, the screen, or black) stays
+    /// before the first pass, once faded in [default: 1.2 with --from, 0.3
+    /// without]
     #[arg(long)]
     lead: Option<f32>,
 
@@ -239,6 +248,9 @@ fn main() -> Result<()> {
     if let Some(Cmd::Ctl(c)) = a.cmd.take() {
         return ctl(c);
     }
+    if a.unlock {
+        return ipc::unlock();
+    }
     if !(a.wallpaper || a.window || a.lock || a.lock_dry_run) && a.snapshot.is_none() {
         Args::command()
             .error(clap::error::ErrorKind::MissingRequiredArgument, "say how to run it: one of --wallpaper, --window, --lock or --lock-dry-run")
@@ -264,7 +276,8 @@ fn main() -> Result<()> {
     };
     // claim the control socket first: a second wallpaper fails right away, in
     // the terminal, before it touches the running one's log
-    let server = socket.map(ipc::Server::bind).transpose()?;
+    let busy = "another deadpixel wallpaper is already running; stop it with `deadpixel ctl quit`";
+    let server = socket.map(|p| ipc::Server::bind(p, busy)).transpose()?;
     if a.detach {
         // before any thread exists (fork copies only the calling one); the
         // child inherits the socket
@@ -328,7 +341,7 @@ fn run(a: Args, server: Option<ipc::Server>) -> Result<()> {
         let desk = match &a.preview_desk {
             Some(p) => {
                 let i = renderer.add_desk(&media::load_image(p, max)?);
-                renderer.timeline.fade_from_screen();
+                renderer.timeline.open_over_screen();
                 Some(i)
             }
             None => None,
@@ -358,9 +371,14 @@ fn run(a: Args, server: Option<ipc::Server>) -> Result<()> {
         if a.lock_dry_run {
             eprintln!("deadpixel: dry run, nothing is locked. Type your password and Enter, or Ctrl+Q, to quit.");
         }
+        // for `--unlock`; locking goes ahead without it, just without that way out
+        let server = ipc::lock_socket_path()
+            .and_then(|p| ipc::Server::bind(p, "another deadpixel lock is already running"))
+            .map_err(|e| eprintln!("deadpixel: `deadpixel --unlock` won't work: {e:#}"))
+            .ok();
         let ui = lockui::LockUi::new(prompt, a.pam_service);
         let desks = desks.map(|j| j.join().unwrap_or_default()).unwrap_or_default();
-        lock::run(renderer, ui, a.lock_dry_run, desks)
+        lock::run(renderer, ui, a.lock_dry_run, desks, server)
     } else if a.window {
         window::run(renderer, a.fullscreen)
     } else {

@@ -8,6 +8,8 @@ pub const SRC_MEDIA: f32 = 1.0;
 pub const SRC_BLACK: f32 = 2.0;
 /// see-through: whatever is under our surface (the shader leaves it transparent)
 pub const SRC_BENEATH: f32 = 3.0;
+/// the screen as it was before we took over (--lock: captured with grim)
+pub const SRC_DESK: f32 = 4.0;
 
 /// How a pass moves across the screen. The numbers are the shader's codes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
@@ -132,7 +134,7 @@ impl Config {
 
 pub struct Timeline {
     cfg: Config,
-    /// source of the opening stage (SRC_FROM, SRC_BLACK or SRC_BENEATH)
+    /// source of the opening stage (SRC_FROM, SRC_BLACK, SRC_BENEATH or SRC_DESK)
     open: f32,
     /// the stages of the run in progress, and how long it waits before the
     /// first pass (including the fade-in on run 0)
@@ -267,13 +269,17 @@ impl Timeline {
         self.pinned = Some(t);
     }
 
-    /// Fade the opening picture in even without --from (it then fades in over
-    /// a capture of the screen, see Renderer::add_desk).
-    pub fn fade_from_screen(&mut self) {
-        let extra = self.cfg.fade.max(0.0) - self.fade;
-        self.fade = self.cfg.fade.max(0.0);
+    /// The screen was captured (see Renderer::add_desk): without --from, open
+    /// on the capture itself, so taking over the screen shows no change until
+    /// the first pass breaks it apart. With --from, that picture still fades
+    /// in over the capture.
+    pub fn open_over_screen(&mut self) {
+        if self.open == SRC_FROM {
+            return;
+        }
+        self.open = SRC_DESK;
         if self.run == 0 {
-            self.run_lead += extra;
+            self.stages[0].src = SRC_DESK;
         }
     }
 

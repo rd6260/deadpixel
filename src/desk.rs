@@ -1,7 +1,8 @@
-//! Grab what each monitor shows right before the lock takes over, so the
-//! opening picture can fade in over the workspace rather than out of black.
-//! Uses `grim` (the usual wlroots/Hyprland screenshot tool); without it the
-//! fade starts from black as before.
+//! Grab what each monitor shows right before the lock takes over. A session
+//! lock hides everything beneath it, so this is the only way to start from the
+//! screen: the reveal opens on the capture (or --from fades in over it) rather
+//! than cutting to black. Uses `grim` (the usual wlroots/Hyprland screenshot
+//! tool); without it the lock opens on black.
 //!
 //! It runs at launch, alongside GPU startup, on a Wayland connection of its own
 //! (just to learn the output names), so it adds nothing to the time to lock.
