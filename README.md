@@ -2,9 +2,7 @@
 
 A video or image wallpaper and lockscreen engine that resolves out of ASCII.
 
-<video src="assets/demo.mp4" controls autoplay loop muted playsinline width="100%">
-  <a href="assets/demo.mp4">Watch the demo</a>
-</video>
+https://github.com/user-attachments/assets/fcf43e0f-41a2-431a-b59d-85e1eb605452
 
 ## Install
 
