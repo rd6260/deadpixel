@@ -17,6 +17,7 @@ raw-window-handle = "0.6"
 smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wgpu = "25"
 winit = "0.30"
 

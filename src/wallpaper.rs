@@ -25,12 +25,17 @@ use smithay_client_toolkit::{
         WaylandSurface,
     },
 };
+use crate::power::{Power, PowerHandler};
 use std::ptr::NonNull;
+use std::time::{Duration, Instant};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_output, wl_surface},
     Connection, Proxy, QueueHandle,
 };
+
+/// No frame callbacks for this long: the screen is covered or off.
+const HIDDEN_AFTER: Duration = Duration::from_millis(500);
 
 /// What `deadpixel ctl` can change that isn't kept in the renderer or timeline.
 pub struct Settings {
@@ -74,6 +79,10 @@ struct Screen {
     pacer: Pacer,
     /// told the compositor nothing shows through any more
     opaque: bool,
+    /// a frame callback is outstanding
+    waiting: bool,
+    /// when the compositor last said it was time to draw
+    last_frame: Instant,
 }
 
 struct App {
@@ -82,6 +91,7 @@ struct App {
     outputs: OutputState,
     compositor: CompositorState,
     layer_shell: LayerShell,
+    power: Power,
     renderer: Renderer,
     only: Option<String>,
     screens: Vec<Screen>,
@@ -110,15 +120,37 @@ impl App {
 
         let surface = gpu_surface(&self.conn, &self.renderer.gpu.instance, layer.wl_surface())?;
 
-        self.screens.push(Screen { surface, layer, output, config: None, size: (0, 0), scale, fresh: true, pacer: Pacer::new(self.renderer.fps), opaque: false });
+        self.screens.push(Screen { surface, layer, output, config: None, size: (0, 0), scale, fresh: true, pacer: Pacer::new(self.renderer.fps), opaque: false, waiting: false, last_frame: Instant::now() });
+        self.power.watch(qh, &self.screens.last().unwrap().output);
         Ok(())
+    }
+
+    /// Whether any screen can be seen: one that is powered on and still gets
+    /// frame callbacks (the compositor stops them for covered surfaces and
+    /// switched-off monitors). When none can, the video is held.
+    fn refresh_suspended(&mut self) {
+        let now = Instant::now();
+        let hidden = self.screens.iter().all(|s| self.power.is_off(&s.output) || now.duration_since(s.last_frame) > HIDDEN_AFTER);
+        self.renderer.set_suspended(hidden);
+    }
+
+    /// How long the main loop may sleep: while the video plays, it has to wake
+    /// up to notice that the frame callbacks stopped.
+    fn wake_in(&self) -> Option<Duration> {
+        (!self.renderer.is_suspended()).then_some(HIDDEN_AFTER / 2)
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>, i: usize) {
         let s = &mut self.screens[i];
         let Some(config) = &s.config else { return };
+        if self.power.is_off(&s.output) {
+            return; // nobody can see it; power_changed starts the loop again
+        }
         let wl = s.layer.wl_surface();
-        wl.frame(qh, wl.clone()); // fires at the next refresh
+        if !s.waiting {
+            wl.frame(qh, wl.clone()); // fires at the next refresh
+            s.waiting = true;
+        }
         if s.pacer.due() || s.fresh {
             s.fresh = false;
             if s.opaque && self.renderer.shows_beneath() {
@@ -322,6 +354,9 @@ impl CompositorHandler for App {
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, wl: &wl_surface::WlSurface, _: u32) {
         if let Some(i) = self.index_of(wl) {
+            self.screens[i].waiting = false;
+            self.screens[i].last_frame = Instant::now();
+            self.refresh_suspended();
             self.draw(qh, i);
         }
     }
@@ -340,6 +375,7 @@ impl OutputHandler for App {
     }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.power.forget(&output);
         self.screens.retain(|s| s.output != output);
     }
 }
@@ -374,6 +410,26 @@ delegate_compositor!(App);
 delegate_output!(App);
 delegate_layer!(App);
 delegate_registry!(App);
+crate::delegate_power!(App);
+
+impl PowerHandler for App {
+    fn power(&mut self) -> &mut Power {
+        &mut self.power
+    }
+    fn power_changed(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput) {
+        for i in 0..self.screens.len() {
+            if &self.screens[i].output == output {
+                if !self.power.is_off(output) {
+                    // woke up: count it as visible again and start drawing
+                    self.screens[i].last_frame = Instant::now();
+                    self.screens[i].fresh = true;
+                }
+                self.draw(qh, i);
+            }
+        }
+        self.refresh_suspended();
+    }
+}
 
 fn name_of(v: impl ValueEnum) -> String {
     v.to_possible_value().map(|p| p.get_name().to_owned()).unwrap_or_default()
@@ -396,6 +452,7 @@ pub fn run(renderer: Renderer, only: Option<String>, settings: Settings, server:
         outputs: OutputState::new(&globals, &qh),
         compositor,
         layer_shell,
+        power: Power::new(&globals, &qh),
         renderer,
         only,
         screens: Vec::new(),
@@ -423,8 +480,9 @@ pub fn run(renderer: Renderer, only: Option<String>, settings: Settings, server:
             return Ok(());
         }
         // wait for Wayland events or a ctl request, whichever comes first
-        if crate::ipc::wait(&conn, &mut queue, Some(&server))? {
+        if crate::ipc::wait(&conn, &mut queue, Some(&server), app.wake_in())? {
             server.serve(|args| app.request(&args));
         }
+        app.refresh_suspended();
     }
 }

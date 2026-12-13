@@ -136,8 +136,9 @@ impl Drop for Server {
 
 /// Wait until the Wayland connection or `server` has something to read, and
 /// read the Wayland events (dispatch them next with `dispatch_pending`).
+/// With a `timeout`, gives up waiting after that long.
 /// Returns whether `server` has requests waiting (see `Server::serve`).
-pub fn wait<D>(conn: &Connection, queue: &mut EventQueue<D>, server: Option<&Server>) -> Result<bool> {
+pub fn wait<D>(conn: &Connection, queue: &mut EventQueue<D>, server: Option<&Server>, timeout: Option<std::time::Duration>) -> Result<bool> {
     match conn.flush() {
         Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         r => r?,
@@ -148,7 +149,7 @@ pub fn wait<D>(conn: &Connection, queue: &mut EventQueue<D>, server: Option<&Ser
         libc::pollfd { fd: server.map_or(-1, Server::fd), events: libc::POLLIN, revents: 0 },
     ];
     // (poll skips a negative fd)
-    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+    if unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout.map_or(-1, |t| t.as_millis().min(i32::MAX as u128) as i32)) } < 0 {
         let e = std::io::Error::last_os_error();
         if e.kind() != std::io::ErrorKind::Interrupted {
             return Err(e).context("waiting for events");

@@ -187,6 +187,8 @@ pub struct Renderer {
     pub gpu: Gpu,
     pub timeline: Timeline,
     motion: Motion,
+    /// nothing can be seen (screens off or covered): hold the video
+    suspended: bool,
     media: Media,
     /// Y, U, V planes
     planes: [wgpu::Texture; 3],
@@ -417,6 +419,7 @@ impl Renderer {
             gpu,
             timeline,
             motion: opts.motion,
+            suspended: false,
             media,
             planes,
             from_size,
@@ -475,7 +478,7 @@ impl Renderer {
         let see = |src: f32| src == crate::timeline::SRC_BENEATH;
         self.beneath = see(s.a.src) || see(s.b.src);
         let frozen = self.motion == Motion::Still && s.revealing && self.media.has_uploaded();
-        self.media.set_paused(frozen);
+        self.media.set_paused(frozen || self.suspended);
         let (gpu, planes, (mw, mh)) = (&self.gpu, &self.planes, (self.media.width, self.media.height));
         if !frozen {
             self.media.with_new_frame(|data| write_yuv(gpu, planes, mw, mh, data));
@@ -530,6 +533,7 @@ impl Renderer {
             let gpu = &self.gpu;
             self.planes = [plane_texture(gpu, "y", mw, mh), plane_texture(gpu, "u", mw / 2, mh / 2), plane_texture(gpu, "v", mw / 2, mh / 2)];
         }
+        media.set_paused(self.suspended);
         self.media = media; // drops the old one, which stops its ffmpeg
         self.rebind();
     }
@@ -561,6 +565,20 @@ impl Renderer {
 
     pub fn set_edges(&mut self, on: bool) {
         self.edges = on;
+    }
+
+    /// Hold the video while nothing shows it (every screen off or covered), so
+    /// ffmpeg blocks on its pipe and uses no CPU. It resumes with the next
+    /// rendered frame once this is cleared.
+    pub fn set_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+        if suspended {
+            self.media.set_paused(true);
+        }
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspended
     }
 
     pub fn set_motion(&mut self, motion: Motion) {
@@ -629,21 +647,25 @@ impl Renderer {
         self.render_on(surface, config, None);
     }
 
-    /// Like `render`, fading in from the screen captured as `desk`.
-    pub fn render_on(&mut self, surface: &wgpu::Surface, config: &wgpu::SurfaceConfiguration, desk: Option<usize>) {
+    /// Like `render`, fading in from the screen captured as `desk`. Returns
+    /// whether a frame was presented; if not, nothing was committed.
+    pub fn render_on(&mut self, surface: &wgpu::Surface, config: &wgpu::SurfaceConfiguration, desk: Option<usize>) -> bool {
         self.update(config.width, config.height, config.format);
         let frame = match surface.get_current_texture() {
             Ok(f) => f,
-            Err(wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) => {
-                surface.configure(&self.gpu.device, config);
-                return;
+            Err(e) => {
+                eprintln!("deadpixel: no frame to draw into: {e}");
+                if matches!(e, wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Lost) {
+                    surface.configure(&self.gpu.device, config);
+                }
+                return false;
             }
-            Err(_) => return,
         };
         let view = frame.texture.create_view(&Default::default());
         let enc = self.encode(&view, config.format, desk);
         self.gpu.queue.submit([enc.finish()]);
         frame.present();
+        true
     }
 
     /// Render offscreen at a pinned timeline time and return RGBA pixels.

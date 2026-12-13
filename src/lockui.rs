@@ -238,6 +238,11 @@ impl LockUi {
         self.checking = Some(rx);
     }
 
+    /// Whether a password is being checked, so `poll` has something to wait for.
+    pub fn is_checking(&self) -> bool {
+        self.checking.is_some()
+    }
+
     /// Poll the PAM worker. Returns true once the password was accepted.
     pub fn poll(&mut self) -> bool {
         let Some(rx) = &self.checking else { return false };

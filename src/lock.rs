@@ -15,7 +15,9 @@
 
 use crate::ipc::Server;
 use crate::lockui::{Key, LockUi};
+use crate::power::{Power, PowerHandler};
 use crate::renderer::{Pacer, Renderer};
+use std::time::{Duration, Instant};
 use crate::wallpaper::gpu_surface;
 use anyhow::{anyhow, Context, Result};
 use smithay_client_toolkit::{
@@ -38,8 +40,15 @@ use smithay_client_toolkit::{
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface},
-    Connection, QueueHandle,
+    Connection, Proxy, QueueHandle,
 };
+
+/// No frame callbacks for this long: the screen is covered or off.
+const HIDDEN_AFTER: Duration = Duration::from_millis(500);
+
+/// How often to look again while something doesn't depend on frame callbacks:
+/// a password being checked, or a frame that failed.
+const RETRY_EVERY: Duration = Duration::from_millis(100);
 
 enum Surf {
     Lock(SessionLockSurface),
@@ -66,6 +75,12 @@ struct Screen {
     pacer: Pacer,
     /// capture of this monitor from just before (see desk.rs)
     desk: Option<usize>,
+    /// a frame callback is outstanding
+    waiting: bool,
+    /// the last frame wasn't presented, so that callback was never committed
+    retry: bool,
+    /// when the compositor last said it was time to draw
+    last_frame: Instant,
 }
 
 struct App {
@@ -74,13 +89,15 @@ struct App {
     outputs: OutputState,
     compositor: CompositorState,
     seats: SeatState,
-    keyboards: Vec<wl_keyboard::WlKeyboard>,
-    pointers: Vec<wl_pointer::WlPointer>,
+    /// at most one of each per seat: a second one would report every event twice
+    keyboards: Vec<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
+    pointers: Vec<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     mods: Modifiers,
     lock_state: SessionLockState,
     lock: Option<SessionLock>,
     /// set for --lock-dry-run
     layer_shell: Option<LayerShell>,
+    power: Power,
     renderer: Renderer,
     /// output name → captured desk
     desks: std::collections::HashMap<String, usize>,
@@ -118,8 +135,43 @@ impl App {
         };
         let surface = gpu_surface(&self.conn, &self.renderer.gpu.instance, surf.wl())?;
         let desk = self.outputs.info(&output).and_then(|i| i.name).and_then(|n| self.desks.get(&n).copied());
-        self.screens.push(Screen { surface, surf, output, config: None, scale, fresh: true, pacer: Pacer::new(self.renderer.fps), desk });
+        self.screens.push(Screen { surface, surf, output, config: None, scale, fresh: true, pacer: Pacer::new(self.renderer.fps), desk, waiting: false, retry: false, last_frame: Instant::now() });
+        self.power.watch(qh, &self.screens.last().unwrap().output);
         Ok(())
+    }
+
+    /// Whether any screen can be seen: one that is powered on and still gets
+    /// frame callbacks (the compositor stops them for covered surfaces and
+    /// switched-off monitors). When none can, the video is held.
+    fn refresh_suspended(&mut self) {
+        let now = Instant::now();
+        let hidden = self.screens.iter().all(|s| self.power.is_off(&s.output) || now.duration_since(s.last_frame) > HIDDEN_AFTER);
+        self.renderer.set_suspended(hidden);
+    }
+
+    /// How long the main loop may sleep: while the video plays, it has to wake
+    /// up to notice that the frame callbacks stopped.
+    fn wake_in(&self) -> Option<Duration> {
+        if self.ui.is_checking() || self.screens.iter().any(|s| s.retry && !self.power.is_off(&s.output)) {
+            return Some(RETRY_EVERY);
+        }
+        (!self.renderer.is_suspended()).then_some(HIDDEN_AFTER / 2)
+    }
+
+    /// The work that must go on even when no frame callback comes: unlocking
+    /// after the password check, and redrawing a failed frame.
+    fn tick(&mut self, qh: &QueueHandle<Self>) {
+        if self.done {
+            return;
+        }
+        if self.ui.poll() {
+            return self.unlock();
+        }
+        for i in 0..self.screens.len() {
+            if self.screens[i].retry {
+                self.draw(qh, i);
+            }
+        }
     }
 
     fn index_of(&self, wl: &wl_surface::WlSurface) -> Option<usize> {
@@ -132,14 +184,13 @@ impl App {
             return;
         }
         let s = &mut self.screens[i];
-        let first = s.config.is_none();
         match self.renderer.gpu.configure(&s.surface, w * s.scale as u32, h * s.scale as u32) {
             Ok(c) => s.config = Some(c),
             Err(e) => return self.error = Some(e),
         }
-        if first {
-            self.draw(qh, i);
-        }
+        // a new size must get a new buffer before anything else is committed
+        s.fresh = true;
+        self.draw(qh, i);
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>, i: usize) {
@@ -151,13 +202,19 @@ impl App {
         }
         let s = &mut self.screens[i];
         let Some(config) = &s.config else { return };
+        if self.power.is_off(&s.output) {
+            return; // nobody can see it; power_changed starts the loop again
+        }
         let wl = s.surf.wl();
-        wl.frame(qh, wl.clone());
-        if s.pacer.due() || s.fresh {
+        if !s.waiting {
+            wl.frame(qh, wl.clone());
+            s.waiting = true;
+        }
+        if s.pacer.due() || s.fresh || s.retry {
             s.fresh = false;
             let overlay = self.ui.overlay();
             self.renderer.set_overlay(&overlay);
-            self.renderer.render_on(&s.surface, config, s.desk);
+            s.retry = !self.renderer.render_on(&s.surface, config, s.desk);
         } else {
             wl.commit();
         }
@@ -170,6 +227,30 @@ impl App {
             lock.unlock();
         }
         let _ = self.conn.roundtrip(); // make sure the compositor saw it before we exit
+    }
+
+    /// The seat lost its keyboard (lid closed, unplugged): let go of ours, or
+    /// it starts reporting again beside the new one when the keyboard is back.
+    fn release_keyboard(&mut self, seat: &wl_seat::WlSeat) {
+        self.keyboards.retain(|(s, k)| {
+            let gone = s == seat;
+            if gone && k.version() >= 3 {
+                k.release();
+            }
+            !gone
+        });
+        // a modifier held at that moment never reports its release
+        self.mods = Modifiers::default();
+    }
+
+    fn release_pointer(&mut self, seat: &wl_seat::WlSeat) {
+        self.pointers.retain(|(s, p)| {
+            let gone = s == seat;
+            if gone && p.version() >= 3 {
+                p.release();
+            }
+            !gone
+        });
     }
 
     /// A request on the socket, from `deadpixel --unlock`.
@@ -283,19 +364,29 @@ impl SeatHandler for App {
     fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
         if cap == Capability::Pointer {
             match self.seats.get_pointer(qh, &seat) {
-                Ok(p) => self.pointers.push(p),
+                Ok(p) => self.pointers.push((seat.clone(), p)),
                 Err(e) => eprintln!("deadpixel: no pointer on a seat: {e}"),
             }
         }
         if cap == Capability::Keyboard {
             match self.seats.get_keyboard(qh, &seat, None) {
-                Ok(k) => self.keyboards.push(k),
+                Ok(k) => self.keyboards.push((seat, k)),
                 Err(e) => eprintln!("deadpixel: no keyboard on a seat: {e}"),
             }
         }
     }
-    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, _: Capability) {}
-    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat, cap: Capability) {
+        if cap == Capability::Keyboard {
+            self.release_keyboard(&seat);
+        }
+        if cap == Capability::Pointer {
+            self.release_pointer(&seat);
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.release_keyboard(&seat);
+        self.release_pointer(&seat);
+    }
 }
 
 impl CompositorHandler for App {
@@ -309,6 +400,9 @@ impl CompositorHandler for App {
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
     fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, wl: &wl_surface::WlSurface, _: u32) {
         if let Some(i) = self.index_of(wl) {
+            self.screens[i].waiting = false;
+            self.screens[i].last_frame = Instant::now();
+            self.refresh_suspended();
             self.draw(qh, i);
         }
     }
@@ -328,6 +422,7 @@ impl OutputHandler for App {
     }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+        self.power.forget(&output);
         self.screens.retain(|s| s.output != output);
     }
 }
@@ -347,6 +442,26 @@ delegate_pointer!(App);
 delegate_session_lock!(App);
 delegate_layer!(App);
 delegate_registry!(App);
+crate::delegate_power!(App);
+
+impl PowerHandler for App {
+    fn power(&mut self) -> &mut Power {
+        &mut self.power
+    }
+    fn power_changed(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput) {
+        for i in 0..self.screens.len() {
+            if &self.screens[i].output == output {
+                if !self.power.is_off(output) {
+                    // woke up: count it as visible again and start drawing
+                    self.screens[i].last_frame = Instant::now();
+                    self.screens[i].fresh = true;
+                }
+                self.draw(qh, i);
+            }
+        }
+        self.refresh_suspended();
+    }
+}
 
 /// `desks`: what each output showed at launch, by name (see desk.rs).
 /// `server`: where `deadpixel --unlock` reaches it.
@@ -367,7 +482,8 @@ pub fn run(renderer: Renderer, ui: LockUi, dry_run: bool, desks: std::collection
         mods: Modifiers::default(),
         lock_state: SessionLockState::new(&globals, &qh),
         lock: None,
-        layer_shell: if dry_run { Some(LayerShell::bind(&globals, &qh).context("compositor has no wlr-layer-shell")?) } else { None },
+        layer_shell: None,
+        power: Power::new(&globals, &qh),
         renderer,
         desks: Default::default(),
         ui,
@@ -376,7 +492,9 @@ pub fn run(renderer: Renderer, ui: LockUi, dry_run: bool, desks: std::collection
         done: false,
         unlock_when_locked: false,
     };
-    queue.roundtrip(&mut app)?; // learn the outputs and seats first
+    // learn the outputs and seats first. Screens can't be made yet (no lock
+    // and no layer shell): they'd miss the captured desks added below
+    queue.roundtrip(&mut app)?;
     app.renderer.prewarm();
     for (name, img) in desks {
         let i = app.renderer.add_desk(&img);
@@ -385,7 +503,9 @@ pub fn run(renderer: Renderer, ui: LockUi, dry_run: bool, desks: std::collection
     if !app.desks.is_empty() {
         app.renderer.timeline.open_over_screen();
     }
-    if !dry_run {
+    if dry_run {
+        app.layer_shell = Some(LayerShell::bind(&globals, &qh).context("compositor has no wlr-layer-shell")?);
+    } else {
         app.lock = Some(app.lock_state.lock(&qh).map_err(|_| anyhow!("the compositor doesn't support ext-session-lock-v1"))?);
     }
     // the reveal starts now, and every monitor gets its first frame right away
@@ -407,10 +527,12 @@ pub fn run(renderer: Renderer, ui: LockUi, dry_run: bool, desks: std::collection
         }
         // frames stop coming while the monitors are off, so the socket is
         // watched alongside Wayland rather than between frames
-        if crate::ipc::wait(&conn, &mut queue, server.as_ref())? {
+        if crate::ipc::wait(&conn, &mut queue, server.as_ref(), app.wake_in())? {
             if let Some(server) = &server {
                 server.serve(|args| app.request(&args));
             }
         }
+        app.refresh_suspended();
+        app.tick(&qh);
     }
 }

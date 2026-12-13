@@ -18,6 +18,7 @@ mod ipc;
 mod lock;
 mod lockui;
 mod media;
+mod power;
 mod renderer;
 mod sigil;
 mod timeline;
